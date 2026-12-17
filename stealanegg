@@ -1,0 +1,362 @@
+-- Check for table that is shared between executions.
+if not shared then
+	return warn("No shared, no script.")
+end
+
+local StealEgg = { connections = {}, drawings = {}, prompts = {}, attempts = {}, enabled = { esp = true, steal = false } }
+
+-- Constants.
+local RARITY_ORDER = { "common", "uncommon", "rare", "epic", "legendary", "mythic", "secret" }
+local TELEPORT_DISTANCE = 4
+local STEAL_DELAY = 0.8
+local ATTEMPT_COOLDOWN = 3
+local TOGGLE_KEY = Enum.KeyCode.RightShift
+
+-- Services.
+local playersService = game:GetService("Players")
+local runService = game:GetService("RunService")
+local userInputService = game:GetService("UserInputService")
+
+-- State.
+local localPlayer = playersService.LocalPlayer
+local currentCamera = workspace.CurrentCamera
+local minRarity = 0
+local baseCFrame = nil
+local statusLabel = nil
+
+---Get the root part a prompt belongs to.
+---@param prompt ProximityPrompt
+---@return BasePart?
+local function getPromptPart(prompt)
+	local parent = prompt.Parent
+	if parent and parent:IsA("BasePart") then return parent end
+
+	local model = prompt:FindFirstAncestorOfClass("Model")
+	return model and (model.PrimaryPart or model:FindFirstChildWhichIsA("BasePart", true))
+end
+
+---Collect every readable text and attribute that may name the rarity.
+---@param prompt ProximityPrompt
+---@return string
+local function getRarityText(prompt)
+	local holder = prompt:FindFirstAncestorOfClass("Model") or prompt.Parent
+	local pieces = { holder.Name, prompt.ObjectText, prompt.ActionText }
+
+	for _, value in pairs(holder:GetAttributes()) do
+		table.insert(pieces, tostring(value))
+	end
+
+	for _, object in ipairs(holder:GetDescendants()) do
+		if object:IsA("TextLabel") then
+			table.insert(pieces, object.Text)
+		elseif object:IsA("StringValue") then
+			table.insert(pieces, object.Value)
+		end
+	end
+
+	return table.concat(pieces, " "):lower()
+end
+
+---Resolve rarity rank (higher is rarer) and label.
+---@param prompt ProximityPrompt
+---@return number, string
+local function getRarity(prompt)
+	local text = getRarityText(prompt)
+
+	for rank = #RARITY_ORDER, 1, -1 do
+		if text:find(RARITY_ORDER[rank]) then
+			return rank, RARITY_ORDER[rank]
+		end
+	end
+
+	return 0, "unknown"
+end
+
+---Decide whether a prompt looks like an egg steal prompt.
+---@param prompt ProximityPrompt
+---@return boolean
+local function isEggPrompt(prompt)
+	local text = (prompt.ActionText .. " " .. prompt.ObjectText):lower()
+	if text:find("steal") or text:find("egg") then return true end
+
+	local model = prompt:FindFirstAncestorOfClass("Model")
+	return model ~= nil and model.Name:lower():find("egg") ~= nil
+end
+
+---Track a prompt if it is an egg prompt.
+---@param object Instance
+local function trackPrompt(object)
+	if not object:IsA("ProximityPrompt") then return end
+	if localPlayer.Character and object:IsDescendantOf(localPlayer.Character) then return end
+	if not isEggPrompt(object) then return end
+	StealEgg.prompts[object] = true
+end
+
+---Return the best valid target: rarest first, nearest on ties.
+---@return ProximityPrompt?, BasePart?
+local function getBestTarget()
+	local character = localPlayer.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+
+	local bestPrompt, bestPart, bestRank, bestDist = nil, nil, -1, math.huge
+
+	for prompt in pairs(StealEgg.prompts) do
+		local part = prompt.Parent and prompt.Enabled and getPromptPart(prompt)
+		if not part then continue end
+
+		local lastAttempt = StealEgg.attempts[prompt]
+		if lastAttempt and os.clock() - lastAttempt < ATTEMPT_COOLDOWN then continue end
+
+		local rank = getRarity(prompt)
+		if rank < minRarity then continue end
+
+		local dist = (part.Position - hrp.Position).Magnitude
+		if rank > bestRank or (rank == bestRank and dist < bestDist) then
+			bestPrompt, bestPart, bestRank, bestDist = prompt, part, rank, dist
+		end
+	end
+
+	return bestPrompt, bestPart
+end
+
+-- Steal the best egg, then return to base.
+local function stealBest()
+	local character = localPlayer.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+	local prompt, part = getBestTarget()
+	if not (hrp and prompt and part) then
+		statusLabel.Text = "Status: no target"
+		return
+	end
+
+	StealEgg.attempts[prompt] = os.clock()
+	local reach = math.min(TELEPORT_DISTANCE, math.max(prompt.MaxActivationDistance - 1, 1))
+	local _, label = getRarity(prompt)
+	statusLabel.Text = "Status: stealing " .. label
+
+	hrp.CFrame = part.CFrame * CFrame.new(0, 0, reach)
+	task.wait(0.15)
+	fireproximityprompt(prompt)
+	task.wait(0.25)
+
+	if baseCFrame then hrp.CFrame = baseCFrame end
+end
+
+-- Draw a label over every tracked egg, rarest highlighted.
+local function updateEsp()
+	for _, drawing in ipairs(StealEgg.drawings) do
+		drawing:Remove()
+	end
+	table.clear(StealEgg.drawings)
+
+	if not StealEgg.enabled.esp then return end
+
+	local bestPrompt = getBestTarget()
+	local character = localPlayer.Character
+	local hrp = character and character:FindFirstChild("HumanoidRootPart")
+
+	for prompt in pairs(StealEgg.prompts) do
+		local part = prompt.Parent and getPromptPart(prompt)
+		if not part then continue end
+
+		local screenPos, onScreen = currentCamera:WorldToViewportPoint(part.Position)
+		if not onScreen then continue end
+
+		local rank, label = getRarity(prompt)
+		local dist = hrp and math.floor((part.Position - hrp.Position).Magnitude) or 0
+
+		local text = Drawing.new("Text")
+		text.Text = string.format("%s%s [%s] %dm", prompt == bestPrompt and "* " or "", prompt.Parent.Name, label, dist)
+		text.Size = 14
+		text.Center = true
+		text.Outline = true
+		text.Color = rank >= 5 and Color3.fromRGB(255, 200, 0) or Color3.new(1, 1, 1)
+		text.Position = Vector2.new(screenPos.X, screenPos.Y)
+		text.Visible = true
+		table.insert(StealEgg.drawings, text)
+	end
+end
+
+---Build a UI button.
+---@param parent Instance
+---@param order number
+---@return TextButton
+local function createButton(parent, order)
+	local button = Instance.new("TextButton")
+	button.Size = UDim2.new(1, -20, 0, 30)
+	button.Position = UDim2.new(0, 10, 0, 40 + (order - 1) * 36)
+	button.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+	button.TextColor3 = Color3.new(1, 1, 1)
+	button.Font = Enum.Font.GothamMedium
+	button.TextSize = 13
+	button.Parent = parent
+	Instance.new("UICorner", button).CornerRadius = UDim.new(0, 6)
+	return button
+end
+
+-- Build the UI.
+local function createUi()
+	local gui = Instance.new("ScreenGui")
+	gui.Name = "StealEggUi"
+	gui.ResetOnSpawn = false
+	gui.Parent = gethui()
+
+	local frame = Instance.new("Frame")
+	frame.Size = UDim2.new(0, 220, 0, 220)
+	frame.Position = UDim2.new(0, 20, 0.4, 0)
+	frame.BackgroundColor3 = Color3.fromRGB(25, 25, 32)
+	frame.Active = true
+	frame.Draggable = true
+	frame.Parent = gui
+	Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+	local title = Instance.new("TextLabel")
+	title.Size = UDim2.new(1, -40, 0, 30)
+	title.Position = UDim2.new(0, 10, 0, 4)
+	title.BackgroundTransparency = 1
+	title.Text = "Steal an Egg"
+	title.TextColor3 = Color3.new(1, 1, 1)
+	title.Font = Enum.Font.GothamBold
+	title.TextSize = 15
+	title.TextXAlignment = Enum.TextXAlignment.Left
+	title.Parent = frame
+
+	local close = Instance.new("TextButton")
+	close.Size = UDim2.new(0, 26, 0, 26)
+	close.Position = UDim2.new(1, -32, 0, 6)
+	close.BackgroundColor3 = Color3.fromRGB(170, 50, 50)
+	close.Text = "X"
+	close.TextColor3 = Color3.new(1, 1, 1)
+	close.Font = Enum.Font.GothamBold
+	close.TextSize = 13
+	close.Parent = frame
+	Instance.new("UICorner", close).CornerRadius = UDim.new(0, 6)
+	close.MouseButton1Click:Connect(function() frame.Visible = false end)
+
+	-- Toggle buttons.
+	local function bindToggle(order, name, key)
+		local button = createButton(frame, order)
+		local function refresh()
+			local on = StealEgg.enabled[key]
+			button.Text = name .. ": " .. (on and "ON" or "OFF")
+			button.BackgroundColor3 = on and Color3.fromRGB(40, 140, 80) or Color3.fromRGB(40, 40, 50)
+		end
+		button.MouseButton1Click:Connect(function()
+			StealEgg.enabled[key] = not StealEgg.enabled[key]
+			refresh()
+		end)
+		refresh()
+	end
+
+	bindToggle(1, "ESP", "esp")
+	bindToggle(2, "Auto Steal", "steal")
+
+	-- Minimum rarity cycler.
+	local rarityButton = createButton(frame, 3)
+	local function refreshRarity()
+		rarityButton.Text = "Min Rarity: " .. (minRarity == 0 and "any" or RARITY_ORDER[minRarity])
+	end
+	rarityButton.MouseButton1Click:Connect(function()
+		minRarity = (minRarity + 1) % (#RARITY_ORDER + 1)
+		refreshRarity()
+	end)
+	refreshRarity()
+
+	-- Save the current position as the return point.
+	local baseButton = createButton(frame, 4)
+	baseButton.Text = "Set Base Here"
+	baseButton.MouseButton1Click:Connect(function()
+		local hrp = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+		if hrp then baseCFrame = hrp.CFrame end
+	end)
+
+	statusLabel = Instance.new("TextLabel")
+	statusLabel.Size = UDim2.new(1, -20, 0, 20)
+	statusLabel.Position = UDim2.new(0, 10, 1, -26)
+	statusLabel.BackgroundTransparency = 1
+	statusLabel.Text = "Status: idle"
+	statusLabel.TextColor3 = Color3.fromRGB(180, 180, 190)
+	statusLabel.Font = Enum.Font.Gotham
+	statusLabel.TextSize = 12
+	statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+	statusLabel.Parent = frame
+
+	-- Close or reopen with the toggle key.
+	table.insert(StealEgg.connections, userInputService.InputBegan:Connect(function(input, processed)
+		if processed or input.KeyCode ~= TOGGLE_KEY then return end
+		frame.Visible = not frame.Visible
+	end))
+
+	StealEgg.gui = gui
+end
+
+-- Block the local player from being kicked.
+local function installAntiKick()
+	local originalNamecall
+	originalNamecall = hookmetamethod(game, "__namecall", newcclosure(function(object, ...)
+		if object == localPlayer and getnamecallmethod() == "Kick" then return end
+		return originalNamecall(object, ...)
+	end))
+end
+
+---Disconnect everything and clean up.
+function StealEgg.detach()
+	StealEgg.running = false
+
+	for _, connection in ipairs(StealEgg.connections) do
+		connection:Disconnect()
+	end
+
+	for _, drawing in ipairs(StealEgg.drawings) do
+		drawing:Remove()
+	end
+
+	if StealEgg.gui then StealEgg.gui:Destroy() end
+end
+
+---Start all features.
+function StealEgg.init()
+	StealEgg.running = true
+	installAntiKick()
+	createUi()
+
+	-- Remember the starting position as base.
+	local hrp = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+	if hrp then baseCFrame = hrp.CFrame end
+
+	-- Track egg prompts now and as they appear.
+	for _, object in ipairs(workspace:GetDescendants()) do
+		trackPrompt(object)
+	end
+	table.insert(StealEgg.connections, workspace.DescendantAdded:Connect(trackPrompt))
+
+	table.insert(StealEgg.connections, runService.RenderStepped:Connect(function()
+		currentCamera = workspace.CurrentCamera
+		updateEsp()
+	end))
+
+	task.spawn(function()
+		while StealEgg.running do
+			if StealEgg.enabled.steal then pcall(stealBest) end
+			task.wait(STEAL_DELAY)
+		end
+	end)
+end
+
+-- Detach any previous instance before re-initializing.
+if shared.StealEgg then
+	shared.StealEgg.detach()
+end
+
+shared.StealEgg = StealEgg
+
+---This is called when initialization errors.
+---@param error string
+local function onInitializeError(error)
+	warn("Failed to initialize.")
+	warn(error)
+	StealEgg.detach()
+end
+
+xpcall(StealEgg.init, onInitializeError)
